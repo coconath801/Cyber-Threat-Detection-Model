@@ -63,6 +63,10 @@ def extract_flows_from_pcap(pcap_bytes):
             f["bwd_bytes"] += pkt_len
         else:
             flows[fwd_key] = {
+                "Source IP": pkt[IP].src,
+                "Source Port": sport,
+                "Destination IP": pkt[IP].dst,
+                "Destination Port": dport,
                 "Source IP:Port": f"{pkt[IP].src}:{sport}",
                 "Dest IP:Port": f"{pkt[IP].dst}:{dport}",
                 "Protocol": "TCP" if TCP in pkt else ("UDP" if UDP in pkt else str(proto)),
@@ -86,6 +90,10 @@ def extract_flows_from_pcap(pcap_bytes):
         idle_times = [iat for iat in iats if iat > 1_000_000]
 
         rows.append({
+            "Source IP": f["Source IP"],
+            "Source Port": f["Source Port"],
+            "Destination IP": f["Destination IP"],
+            "Destination Port": f["Destination Port"],
             "Source IP:Port": f["Source IP:Port"],
             "Dest IP:Port": f["Dest IP:Port"],
             "Protocol": f["Protocol"],
@@ -120,10 +128,10 @@ def prepare_features(df_flows):
     return out[features].fillna(medians)
 
 # ---------------------------------------------------------
-# 4. CSV-TO-PCAP SYNTHESIZER
+# 4. FLOW-TO-PCAP SYNTHESIZER (FOR CSV->PCAP & EXPORTS)
 # ---------------------------------------------------------
-def csv_to_pcap_bytes(df_csv, max_rows=200):
-    df = df_csv.copy()
+def flows_to_pcap_bytes(df_flows, max_rows=500):
+    df = df_flows.copy().reset_index(drop=True)
     df.columns = df.columns.str.strip()
     df = df.head(max_rows)
 
@@ -133,6 +141,11 @@ def csv_to_pcap_bytes(df_csv, max_rows=200):
     for idx, row in df.iterrows():
         src_ip = str(row.get("Source IP", f"10.0.{(idx // 250) % 250}.{(idx % 250) + 1}")).strip()
         dst_ip = str(row.get("Destination IP", "192.168.1.10")).strip()
+        if src_ip in ["", "nan", "None"]:
+            src_ip = f"10.0.{(idx // 250) % 250}.{(idx % 250) + 1}"
+        if dst_ip in ["", "nan", "None"]:
+            dst_ip = "192.168.1.10"
+
         sport = int(pd.to_numeric(row.get("Source Port", 40000 + (idx % 10000)), errors="coerce") or (40000 + (idx % 10000)))
         dport = int(pd.to_numeric(row.get("Destination Port", 80), errors="coerce") or 80)
 
@@ -149,7 +162,6 @@ def csv_to_pcap_bytes(df_csv, max_rows=200):
         fwd_payload_len = max(int(fwd_bytes / fwd_pkts) - 40, 0)
         bwd_payload_len = max(int(bwd_bytes / max(bwd_pkts, 1)) - 40, 0)
 
-        # Synthesize forward packets
         for i in range(fwd_pkts):
             flags = "S" if (i == 0 and bwd_pkts == 0) else "PA"
             payload = b"F" * min(fwd_payload_len, 1400)
@@ -157,7 +169,6 @@ def csv_to_pcap_bytes(df_csv, max_rows=200):
             p.time = flow_start + (i * step)
             pkts.append(p)
 
-        # Synthesize backward packets
         for j in range(bwd_pkts):
             payload = b"B" * min(bwd_payload_len, 1400)
             p = IP(src=dst_ip, dst=src_ip) / TCP(sport=dport, dport=sport, flags="PA") / payload
@@ -239,22 +250,51 @@ def build_demo_csv():
 st.title("🛡️ PCAP & CSV Network Threat Detector")
 st.markdown(
     f"Analyze raw packet captures (`.pcap`/`.pcapng`) or flow logs (`.csv`) using **{artifact['model_name']}**, "
-    f"or convert a `.csv` flow log into a downloadable `.pcap` file."
+    f"tune the suspicion threshold, and export results as `.csv` or `.pcap`."
 )
 
 with st.sidebar:
-    st.header("Sample Test Files")
+    st.header("🎚️ Detection Sensitivity")
+    attack_threshold = st.slider(
+        "Attack Threshold (%)",
+        min_value=5,
+        max_value=95,
+        value=50,
+        step=5,
+        help="Flows with an attack probability at or above this percentage are flagged as ATTACK.",
+    )
+    watch_margin = st.slider(
+        "Suspicious Watchlist Band (%)",
+        min_value=0,
+        max_value=30,
+        value=15,
+        step=5,
+        help="Flows within this percentage range below the Attack Threshold are flagged as SUSPICIOUS.",
+    )
+    thresh_prob = attack_threshold / 100.0
+    suspicious_prob = max(0.0, (attack_threshold - watch_margin) / 100.0)
+    st.caption(
+        f"**Rules:**\n"
+        f"- 🚨 **ATTACK:** $\ge {attack_threshold}\%$\n"
+        f"- ⚠️ **SUSPICIOUS:** ${max(0, attack_threshold - watch_margin)}\%$ – ${attack_threshold - 1}\%$\n"
+        f"- ✅ **BENIGN:** $< {max(0, attack_threshold - watch_margin)}\%$"
+    )
+
+    st.divider()
+    st.header("📥 Sample Test Files")
     st.download_button(
         label="⬇️ Download Sample .pcap",
         data=build_demo_pcap(),
         file_name="sample_network_capture.pcap",
         mime="application/vnd.tcpdump.pcap",
+        use_container_width=True,
     )
     st.download_button(
         label="⬇️ Download Sample .csv",
         data=build_demo_csv(),
         file_name="sample_network_flows.csv",
         mime="text/csv",
+        use_container_width=True,
     )
 
 tab_detect, tab_convert = st.tabs(["🔍 Threat Detection (.pcap or .csv)", "🔄 Convert .csv to .pcap"])
@@ -268,6 +308,7 @@ with tab_detect:
 
     if uploaded_file is not None:
         file_ext = uploaded_file.name.lower().split(".")[-1]
+        base_name = uploaded_file.name.rsplit(".", 1)[0]
 
         if file_ext in ["pcap", "pcapng"]:
             with st.spinner("Reading packets and translating flows into model features..."):
@@ -290,16 +331,70 @@ with tab_detect:
 
         X_model = prepare_features(raw_flows)
         probs = model.predict_proba(X_model)[:, 1]
-        preds = (probs >= 0.5).astype(int)
+
+        # Apply three-tier threshold classification
+        status_labels = np.where(
+            probs >= thresh_prob,
+            "🚨 ATTACK",
+            np.where(probs >= suspicious_prob, "⚠️ SUSPICIOUS", "✅ BENIGN"),
+        )
 
         results = raw_flows[meta_cols].copy() if meta_cols else pd.DataFrame(index=raw_flows.index)
-        results["Prediction"] = np.where(preds == 1, "🚨 ATTACK", "✅ BENIGN")
+        results["Prediction"] = status_labels
         results["Attack Probability (%)"] = (probs * 100).round(2)
 
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Total Flows Analyzed", len(results))
-        col2.metric("Threats Detected", int(preds.sum()))
-        col3.metric("Benign Flows", int((preds == 0).sum()))
+        n_attack = int((probs >= thresh_prob).sum())
+        n_suspicious = int(((probs >= suspicious_prob) & (probs < thresh_prob)).sum())
+        n_benign = int((probs < suspicious_prob).sum())
+
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Total Flows", len(results))
+        col2.metric("🚨 Attacks", n_attack)
+        col3.metric("⚠️ Suspicious", n_suspicious)
+        col4.metric("✅ Benign", n_benign)
+
+        # --- EXPORT / DOWNLOAD SECTION ---
+        st.subheader("💾 Export Detection Results")
+        export_scope = st.radio(
+            "Choose which flows to include in your download:",
+            ["All Analyzed Flows", "Only Flagged Flows (🚨 ATTACK & ⚠️ SUSPICIOUS)"],
+            horizontal=True,
+        )
+
+        full_export_df = pd.concat([results, X_model], axis=1)
+        if export_scope.startswith("Only Flagged"):
+            mask = probs >= suspicious_prob
+            export_df = full_export_df[mask]
+            export_flows_raw = raw_flows[mask]
+            suffix = "_flagged"
+        else:
+            export_df = full_export_df
+            export_flows_raw = raw_flows
+            suffix = "_analyzed"
+
+        dl_col1, dl_col2 = st.columns(2)
+        with dl_col1:
+            csv_export_bytes = export_df.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label=f"⬇️ Download Results as .csv ({len(export_df)} flows)",
+                data=csv_export_bytes,
+                file_name=f"{base_name}{suffix}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        with dl_col2:
+            if len(export_flows_raw) > 0:
+                pcap_export_bytes, exported_pkts, _ = flows_to_pcap_bytes(export_flows_raw, max_rows=500)
+                st.download_button(
+                    label=f"⬇️ Download Flows as .pcap ({exported_pkts} pkts)",
+                    data=pcap_export_bytes,
+                    file_name=f"{base_name}{suffix}.pcap",
+                    mime="application/vnd.tcpdump.pcap",
+                    use_container_width=True,
+                )
+            else:
+                st.info("No flows match the selected filter to export as .pcap.")
 
         st.subheader("Flow Classification Results")
         st.dataframe(results, use_container_width=True)
@@ -321,7 +416,7 @@ with tab_convert:
     if csv_to_convert is not None:
         df_in = pd.read_csv(csv_to_convert)
         with st.spinner("Synthesizing packets and building .pcap file..."):
-            pcap_bytes, pkt_count, flow_count = csv_to_pcap_bytes(df_in, max_rows=max_rows)
+            pcap_bytes, pkt_count, flow_count = flows_to_pcap_bytes(df_in, max_rows=max_rows)
 
         st.success(f"Converted **{flow_count} flows** into **{pkt_count} network packets**!")
         out_name = csv_to_convert.name.rsplit(".", 1)[0] + "_converted.pcap"
