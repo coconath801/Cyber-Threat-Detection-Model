@@ -1,4 +1,5 @@
 import io
+import os
 import tempfile
 import streamlit as st
 import joblib
@@ -13,11 +14,11 @@ st.set_page_config(page_title="PCAP Cyber Threat Detector", page_icon="🛡️",
 # ---------------------------------------------------------
 @st.cache_resource
 def load_artifact():
-    return joblib.load("cyber_threat_model.joblib")
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    model_path = os.path.join(base_dir, "cyber_threat_model.joblib")
+    return joblib.load(model_path)
 
 artifact = load_artifact()
-model = artifact["model"]
-base_cols = artifact["base_cols"]
 features = artifact["features"]
 medians = artifact["medians"]
 add_combined_flag = artifact["add_combined"]
