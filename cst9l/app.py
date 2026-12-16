@@ -19,6 +19,8 @@ def load_artifact():
     return joblib.load(model_path)
 
 artifact = load_artifact()
+model = artifact["model"]
+base_cols = artifact["base_cols"]
 features = artifact["features"]
 medians = artifact["medians"]
 add_combined_flag = artifact["add_combined"]
