@@ -122,6 +122,9 @@ def prepare_features(df_flows):
 # ---------------------------------------------------------
 # 4. HELPER: GENERATE A DEMO PCAP FILE FOR TESTING
 # ---------------------------------------------------------
+# ---------------------------------------------------------
+# 4. HELPER: GENERATE A DEMO PCAP FILE FOR TESTING
+# ---------------------------------------------------------
 def build_demo_pcap():
     pkts = []
     # Flow 1: Normal HTTPS session (10 bidirectional packets with realistic payload sizes)
@@ -139,9 +142,13 @@ def build_demo_pcap():
         p_dos.time = t + 2.0 + (i * 0.0005)
         pkts.append(p_dos)
 
-    buf = io.BytesIO()
-    wrpcap(buf, pkts)
-    return buf.getvalue()
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pcap") as tmp:
+        tmp_path = tmp.name
+    wrpcap(tmp_path, pkts)
+    with open(tmp_path, "rb") as f:
+        data = f.read()
+    os.remove(tmp_path)
+    return data
 
 # ---------------------------------------------------------
 # 5. STREAMLIT USER INTERFACE
